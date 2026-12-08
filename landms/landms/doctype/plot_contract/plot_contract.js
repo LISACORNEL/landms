@@ -22,6 +22,7 @@ frappe.ui.form.on("Plot Contract", {
 
     render_payment_progress_bar(frm);
     refresh_linked_documents(frm);
+    show_payments(frm);
 
     // --- Action buttons ---
 
@@ -314,4 +315,55 @@ function refresh_linked_documents(frm) {
       );
     },
   });
+}
+
+function show_payments(frm) {
+  const wrapper = frm.get_field("payments_html")?.$wrapper;
+  if (!wrapper) return;
+
+  wrapper.empty();
+  const payments = (frm.doc.__onload || {}).payments || [];
+  if (!payments.length) {
+    $('<div class="text-muted small">')
+      .text(__("No payment yet."))
+      .appendTo(wrapper);
+    return;
+  }
+
+  const table = $('<table class="table table-bordered table-sm">').appendTo(
+    wrapper
+  );
+  const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+  [__("Date"), __("Bank Reference"), __("Amount"), __("Payment")].forEach(
+    (title) => $("<th>").text(title).appendTo(head)
+  );
+
+  // every value goes in as text: a bank reference is typed outside the system
+  const body = $("<tbody>").appendTo(table);
+  const currency = frappe.defaults.get_default("currency");
+  let total = 0;
+  payments.forEach((row) => {
+    total += row.amount;
+    const line = $("<tr>").appendTo(body);
+    $("<td>")
+      .text(frappe.datetime.str_to_user(row.posting_date))
+      .appendTo(line);
+    $("<td>")
+      .text(row.bank_reference || "")
+      .appendTo(line);
+    $('<td class="text-right">')
+      .text(format_currency(row.amount, currency))
+      .appendTo(line);
+    $("<a>")
+      .attr("href", frappe.utils.get_form_link("Payment Entry", row.payment))
+      .text(row.payment)
+      .appendTo($("<td>").appendTo(line));
+  });
+
+  const foot = $("<tr>").appendTo($("<tfoot>").appendTo(table));
+  $('<th colspan="2">').text(__("Total")).appendTo(foot);
+  $('<th class="text-right">')
+    .text(format_currency(total, currency))
+    .appendTo(foot);
+  $("<th>").appendTo(foot);
 }
