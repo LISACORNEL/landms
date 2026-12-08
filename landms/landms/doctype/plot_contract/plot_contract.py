@@ -11,6 +11,7 @@ from landms.landms.doctype.land_acquisition.land_acquisition import (
 from landms.landms.doctype.plot_application.application_status import set_application_status
 from landms.landms.doctype.plot_master.plot_status import link, set_plot_status
 from landms.sales_order_hooks import _post_credit_note_for_outstanding
+from landms.utils.invoice_payments import payments_on_invoice
 
 
 class PlotContract(Document):
@@ -272,6 +273,10 @@ class PlotContract(Document):
 		if self.booking_fee_invoice and frappe.db.exists("Sales Invoice", self.booking_fee_invoice):
 			return self.booking_fee_invoice
 		return ""
+
+	def onload(self):
+		"""Give the form the payments on the plot invoice; nothing is stored on the contract."""
+		self.set_onload("payments", payments_on_invoice(self._get_plot_invoice_name()))
 
 	# ------------------------------------------------------------------ #
 	#  Payment sync (single-SI mirror)                                     #
