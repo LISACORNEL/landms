@@ -6,7 +6,7 @@ import frappe
 from erpnext.accounts.utils import update_accounting_ledgers_after_reference_removal
 from frappe.desk.form.load import getdoc
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import flt
+from frappe.utils import flt, today
 
 from landms.payment_sync import create_payment_entry_for_sales_order
 from landms.utils.invoice_payments import payments_on_invoice
@@ -67,8 +67,28 @@ def _pay(contract, amount, named_after_reference=True):
 	return payment, reference
 
 
+def _overpay(contract, extra):
+	"""Pay all that is owed and some more; returns (payment, what was owed)."""
+	owed = flt(frappe.db.get_value("Sales Invoice", _plot_invoice(contract), "outstanding_amount"))
+	payment, _reference = _pay(contract, owed + extra)
+	return payment, owed
+
+
+def _free_money_row(payment):
+	"""The ledger row that holds what the payment did not apply."""
+	return frappe.db.get_value(
+		"Payment Ledger Entry",
+		{"voucher_no": payment, "against_voucher_type": "Payment Entry", "against_voucher_no": payment},
+		"name",
+	)
+
+
 def _listed(contract):
 	return payments_on_invoice(_plot_invoice(contract))
+
+
+def _line(contract, payment):
+	return next(row for row in _listed(contract) if row.payment == payment)
 
 
 def _form(name):
@@ -207,6 +227,117 @@ class TestPaymentsOnInvoice(FrappeTestCase):
 		dates = [r.posting_date for r in rows]
 		self.assertEqual(rows[0].payment, earlier)
 		self.assertEqual(dates, sorted(dates))
+
+	def test_a_payment_taken_in_full_has_nothing_left_over(self):
+		contract = self._contract()
+		payment, _reference = _pay(contract, 1000)
+
+		row = _line(contract, payment)
+		self.assertEqual(flt(row.received, 2), 1000)
+		self.assertEqual(flt(row.amount, 2), 1000)
+		self.assertEqual(flt(row.not_applied, 2), 0)
+
+	def test_an_overpaid_payment_shows_what_was_taken_and_what_is_left(self):
+		contract = self._contract()
+		payment, owed = _overpay(contract, 250000)
+
+		row = _line(contract, payment)
+		self.assertEqual(flt(row.received, 2), flt(owed + 250000, 2))
+		self.assertEqual(flt(row.amount, 2), flt(owed, 2))
+		self.assertEqual(flt(row.not_applied, 2), 250000)
+		self.assertEqual(
+			flt(row.not_applied, 2),
+			flt(frappe.db.get_value("Payment Entry", payment, "unallocated_amount"), 2),
+		)
+
+	def test_what_is_left_over_belongs_to_its_own_payment(self):
+		contract = self._contract()
+		first, _reference = _pay(contract, 1000)
+		second, _owed = _overpay(contract, 250000)
+
+		self.assertEqual(flt(_line(contract, first).not_applied, 2), 0)
+		self.assertEqual(flt(_line(contract, second).not_applied, 2), 250000)
+
+	def test_free_money_a_journal_took_is_no_longer_left_over(self):
+		contract = self._contract()
+		payment, _owed = _overpay(contract, 250000)
+
+		# the row a refund journal that names the payment leaves in the ledger
+		_add_ledger_row(
+			_free_money_row(payment), voucher_type="Journal Entry", voucher_no="TEST-REFUND", amount=100000
+		)
+
+		self.assertEqual(flt(_line(contract, payment).not_applied, 2), 150000)
+
+	def test_money_kept_on_a_sales_order_counts_as_not_applied(self):
+		contract = self._contract()
+		payment, _owed = _overpay(contract, 250000)
+
+		# the row ERPNext writes for money a payment keeps as an advance on an order
+		_add_ledger_row(_free_money_row(payment), amount=-70000)
+
+		self.assertEqual(flt(_line(contract, payment).not_applied, 2), 320000)
+
+	def test_a_same_named_document_of_another_kind_is_not_counted(self):
+		contract = self._contract()
+		payment, _owed = _overpay(contract, 250000)
+
+		# names are unique only within one kind of document
+		_add_ledger_row(_free_money_row(payment), against_voucher_type="Journal Entry", amount=-70000)
+
+		self.assertEqual(flt(_line(contract, payment).not_applied, 2), 250000)
+
+	def test_a_refund_paid_out_shows_as_a_minus(self):
+		contract = self._contract()
+		payment, _reference = _pay(contract, 1000)
+		invoice = frappe.get_doc("Sales Invoice", _plot_invoice(contract))
+		# the row a credit note 300 above the balance leaves, so that ERPNext accepts a refund of 300
+		_add_ledger_row(
+			_ledger_rows(payment, invoice.name)[0],
+			voucher_type="Sales Invoice",
+			voucher_no="TEST-CREDIT-NOTE",
+			amount=-(flt(invoice.outstanding_amount) + 300),
+		)
+		frappe.db.set_value("Sales Invoice", invoice.name, "outstanding_amount", -300)
+
+		refund = frappe.get_doc(
+			{
+				"doctype": "Payment Entry",
+				"payment_type": "Pay",
+				"posting_date": today(),
+				"company": invoice.company,
+				"party_type": "Customer",
+				"party": invoice.customer,
+				"paid_from": frappe.db.get_single_value("LandMS Settings", "tcb_bank_account"),
+				"paid_to": invoice.debit_to,
+				"paid_amount": 300,
+				"received_amount": 300,
+				"reference_no": f"TEST-{frappe.generate_hash(length=10).upper()}",
+				"reference_date": today(),
+				"references": [
+					{
+						"reference_doctype": "Sales Invoice",
+						"reference_name": invoice.name,
+						"allocated_amount": -300,
+					}
+				],
+			}
+		).insert(ignore_permissions=True)
+		refund.submit()
+
+		row = _line(contract, refund.name)
+		self.assertEqual(flt(row.received, 2), -300)
+		self.assertEqual(flt(row.amount, 2), -300)
+		self.assertEqual(flt(row.not_applied, 2), 0)
+
+	def test_a_delinked_free_money_row_is_not_counted(self):
+		contract = self._contract()
+		payment, owed = _overpay(contract, 250000)
+		frappe.db.set_value("Payment Ledger Entry", _free_money_row(payment), "delinked", 1)
+
+		row = _line(contract, payment)
+		self.assertEqual(flt(row.not_applied, 2), 0)
+		self.assertEqual(flt(row.amount, 2), flt(owed, 2))
 
 	def test_no_invoice_or_an_unknown_one_lists_nothing(self):
 		self.assertEqual(payments_on_invoice(None), [])

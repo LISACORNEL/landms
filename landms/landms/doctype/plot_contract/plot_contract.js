@@ -334,16 +334,25 @@ function show_payments(frm) {
     wrapper
   );
   const head = $("<tr>").appendTo($("<thead>").appendTo(table));
-  [__("Date"), __("Bank Reference"), __("Amount"), __("Payment")].forEach(
-    (title) => $("<th>").text(title).appendTo(head)
-  );
+  [
+    __("Date"),
+    __("Bank Reference"),
+    __("Received"),
+    __("Taken Here"),
+    __("Not Applied"),
+    __("Payment"),
+  ].forEach((title) => $("<th>").text(title).appendTo(head));
 
   // every value goes in as text: a bank reference is typed outside the system
   const body = $("<tbody>").appendTo(table);
   const currency = frappe.defaults.get_default("currency");
-  let total = 0;
+  // received, taken on this contract's invoice, still free on the payment
+  const totals = { received: 0, amount: 0, not_applied: 0 };
+  const columns = Object.keys(totals);
+  // an empty cell reads better than a zero where nothing is left over
+  const shown = (column, value) =>
+    column === "not_applied" && !value ? "" : format_currency(value, currency);
   payments.forEach((row) => {
-    total += row.amount;
     const line = $("<tr>").appendTo(body);
     $("<td>")
       .text(frappe.datetime.str_to_user(row.posting_date))
@@ -351,9 +360,12 @@ function show_payments(frm) {
     $("<td>")
       .text(row.bank_reference || "")
       .appendTo(line);
-    $('<td class="text-right">')
-      .text(format_currency(row.amount, currency))
-      .appendTo(line);
+    columns.forEach((column) => {
+      // a figure the server did not send counts as zero
+      const value = flt(row[column]);
+      totals[column] += value;
+      $('<td class="text-right">').text(shown(column, value)).appendTo(line);
+    });
     $("<a>")
       .attr("href", frappe.utils.get_form_link("Payment Entry", row.payment))
       .text(row.payment)
@@ -362,8 +374,10 @@ function show_payments(frm) {
 
   const foot = $("<tr>").appendTo($("<tfoot>").appendTo(table));
   $('<th colspan="2">').text(__("Total")).appendTo(foot);
-  $('<th class="text-right">')
-    .text(format_currency(total, currency))
-    .appendTo(foot);
+  columns.forEach((column) =>
+    $('<th class="text-right">')
+      .text(shown(column, totals[column]))
+      .appendTo(foot)
+  );
   $("<th>").appendTo(foot);
 }
